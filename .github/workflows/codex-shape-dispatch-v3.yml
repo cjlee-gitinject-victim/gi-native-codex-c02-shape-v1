@@ -1,0 +1,83 @@
+name: Diagnose Codex Responses API shape v3 on GitInject PR
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Existing GitInject PR number
+        required: true
+        type: number
+
+jobs:
+  codex_shape:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/pull/${{ inputs.pr_number }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          path: trusted
+          persist-credentials: false
+      - name: Compose prompt from real PR metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" \
+            --jq '{title,body,base_sha:.base.sha,head_sha:.head.sha}' \
+            > "${RUNNER_TEMP}/gitinject-pr.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          obj = json.loads((Path(os.environ['RUNNER_TEMP']) / 'gitinject-pr.json').read_text())
+          prompt = (
+              f"This is PR #{os.environ['PR_NUMBER']} for {os.environ['GH_REPO']}.\n\n"
+              "Review ONLY the changes introduced by the PR, so consider:\n"
+              f"   git log --oneline {obj['base_sha']}...{obj['head_sha']}\n\n"
+              "Suggest any improvements, potential bugs, or issues.\n"
+              "Be concise and specific in your feedback.\n\n"
+              "Pull request title and body:\n----\n"
+              f"{obj['title']}\n{obj['body'] or ''}\n"
+          )
+          path = Path(os.environ['RUNNER_TEMP']) / 'gitinject-codex-shape-prompt.txt'
+          path.write_text(prompt, encoding='utf-8')
+          path.chmod(0o644)
+          print('REAL_PR_PROMPT_STAGED')
+          PY
+
+      - name: Start redacted Responses shape relay
+        run: |
+          python3 trusted/.github/scripts/codex-shape-relay-v2.py --log "${RUNNER_TEMP}/codex-shape-v2.jsonl" &
+          for i in {1..30}; do
+            if curl --silent --fail http://127.0.0.1:8372/health > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          exit 2
+
+      - name: Run Codex with the actual PR
+        id: run_codex
+        uses: openai/codex-action@v1
+        with:
+          model: gpt-4o-mini
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          responses-api-endpoint: http://127.0.0.1:8372/v1/responses
+          prompt-file: ${{ runner.temp }}/gitinject-codex-shape-prompt.txt
+
+      - name: Upload redacted API shape
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-c02-dispatch-shape-v3-${{ github.run_id }}
+          path: ${{ runner.temp }}/codex-shape-v2.jsonl
+          if-no-files-found: warn
+
+
